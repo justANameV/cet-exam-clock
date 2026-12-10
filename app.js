@@ -3,6 +3,7 @@
 
   const STORAGE_HISTORY_KEY = 'cet6_exam_history_v1';
   const STORAGE_PREFS_KEY = 'cet6_exam_prefs_v1';
+  const STORAGE_SESSION_KEY = 'cet6_exam_session_v1';
 
   const EXAM_MODES = {
     cet4: {
@@ -64,7 +65,8 @@
     running: false,
     finished: false,
     elapsedExamSec: 0,
-    lastFrameTs: null,
+    lastWallMs: null,
+    lastSaveWallMs: 0,
     activeModuleId: 'writing',
     lastStageId: null,
     alertedFlags: new Set(),
@@ -314,7 +316,9 @@
     const startSec = parseStartTimeSec(state.startTimeStr);
     const totalDur = getTotalExamDurationSec();
     const clampedElapsed = Math.min(state.elapsedExamSec, totalDur);
+    const flooredElapsed = Math.floor(clampedElapsed);
     const simSec = startSec + clampedElapsed;
+    const displaySimSec = startSec + flooredElapsed;
 
     // Analog Clock Angles
     const simSecInDay = simSec % 86400;
@@ -332,12 +336,12 @@
     el.handSecondGroup.setAttribute('transform', `rotate(${secAngle.toFixed(2)} 160 160)`);
     el.analogAmPm.textContent = hrs >= 12 ? '下午 PM' : '上午 AM';
 
-    // Digital Clock Readouts
-    el.digitalSimTime.textContent = formatHMS(simSec);
+    // Digital Clock Readouts (aligned on whole seconds so simTime + totalRem == examEnd)
+    el.digitalSimTime.textContent = formatHMS(displaySimSec);
 
     const { stage } = getCurrentStageInfo();
-    const stageRem = Math.max(0, stage.endOffsetSec - clampedElapsed);
-    const totalRem = Math.max(0, totalDur - clampedElapsed);
+    const stageRem = Math.max(0, stage.endOffsetSec - flooredElapsed);
+    const totalRem = Math.max(0, totalDur - flooredElapsed);
 
     el.digitalStageRem.textContent = formatDurationMMSS(stageRem);
     el.digitalTotalRem.textContent = formatHMS(totalRem);
@@ -403,17 +407,17 @@
       const warnKey5 = `${stage.id}_5m`;
       const warnKey1 = `${stage.id}_1m`;
 
-      if (stage.id === 'reading_trans' && stageRem <= 900 && stageRem > 895 && !state.alertedFlags.has(warnKey15)) {
+      if (stage.id === 'reading_trans' && stageRem <= 900 && !state.alertedFlags.has(warnKey15)) {
         state.alertedFlags.add(warnKey15);
         showVisualAlert('提醒：距离考试结束还有 15 分钟，请留意涂卡与翻译进度', 'warn');
       }
-      if (stageRem <= 300 && stageRem > 295 && !state.alertedFlags.has(warnKey5)) {
+      if (stageRem <= 300 && !state.alertedFlags.has(warnKey5)) {
         state.alertedFlags.add(warnKey5);
-        showVisualAlert(`提醒：${stage.name} 剩余 5 分钟`, 'warn');
+        showVisualAlert(`提醒：${stage.name} 剩余不足 5 分钟`, 'warn');
       }
-      if (stageRem <= 60 && stageRem > 55 && !state.alertedFlags.has(warnKey1)) {
+      if (stageRem <= 60 && !state.alertedFlags.has(warnKey1)) {
         state.alertedFlags.add(warnKey1);
-        showVisualAlert(`提醒：${stage.name} 仅剩 1 分钟！`, 'danger');
+        showVisualAlert(`提醒：${stage.name} 仅剩不足 1 分钟！`, 'danger');
       }
     }
   }
@@ -468,7 +472,9 @@
       });
 
       card.querySelector('[data-action="focus"]').addEventListener('click', () => {
+        syncExamProgress();
         state.activeModuleId = def.id;
+        saveSessionState();
         renderModules();
         renderClocks();
       });
@@ -494,6 +500,7 @@
   }
 
   function toggleQuestion(modId, qId) {
+    syncExamProgress();
     const mState = state.modules[modId];
     if (mState.doneQuestions.has(qId)) {
       mState.doneQuestions.delete(qId);
@@ -507,11 +514,13 @@
         mState.completed = true;
       }
     }
+    saveSessionState();
     renderModules();
     renderClocks();
   }
 
   function toggleModuleComplete(modId) {
+    syncExamProgress();
     const defs = getModuleDefs();
     const def = defs.find((m) => m.id === modId);
     const mState = state.modules[modId];
@@ -525,6 +534,7 @@
       const nextMod = defs.slice(idx + 1).find((m) => !state.modules[m.id].completed);
       if (nextMod) state.activeModuleId = nextMod.id;
     }
+    saveSessionState();
     renderModules();
     renderClocks();
   }
@@ -535,26 +545,39 @@
       resetExam();
       return;
     }
-    state.running = !state.running;
-    state.lastFrameTs = state.running ? performance.now() : null;
+    if (state.running) {
+      syncExamProgress();
+      state.running = false;
+      state.lastWallMs = null;
+    } else {
+      state.running = true;
+      state.lastWallMs = Date.now();
+    }
     el.btnStartPause.textContent = state.running ? '暂停计时' : '继续模拟';
 
     if (state.running && !state.lastStageId) {
       state.lastStageId = getCurrentStageInfo().stage.id;
     }
+    saveSessionState();
     renderTimeline();
+    renderClocks();
   }
 
   function jumpToStage(targetIndex) {
     const stages = getActiveStages();
     if (targetIndex < 0 || targetIndex >= stages.length) return;
+    syncExamProgress();
     const target = stages[targetIndex];
     state.elapsedExamSec = target.startOffsetSec;
+    if (state.running) {
+      state.lastWallMs = Date.now();
+    }
     state.finished = false;
     state.lastStageId = target.id;
     if (target.defaultModule) {
       state.activeModuleId = target.defaultModule;
     }
+    saveSessionState();
     renderTimeline();
     renderClocks();
     renderModules();
@@ -573,11 +596,12 @@
     state.running = false;
     state.finished = false;
     state.elapsedExamSec = 0;
-    state.lastFrameTs = null;
+    state.lastWallMs = null;
     state.lastStageId = null;
     state.alertedFlags.clear();
     el.btnStartPause.textContent = '开始模拟';
     initModulesState();
+    clearSessionState();
     renderTimeline();
     renderClocks();
     renderModules();
@@ -588,14 +612,17 @@
       openHistoryModal();
       return;
     }
+    syncExamProgress();
     state.running = false;
     state.finished = true;
-    state.lastFrameTs = null;
+    state.lastWallMs = null;
     el.btnStartPause.textContent = '重新开始';
+    clearSessionState();
     saveCurrentReport();
     showVisualAlert('模拟结束！已为你生成本次做题用时复盘报告', 'info');
     renderTimeline();
     renderClocks();
+    renderModules();
     openHistoryModal();
   }
 
@@ -675,34 +702,178 @@
     el.historyModal.hidden = false;
   }
 
-  // Animation Loop
-  function tick(now) {
-    if (state.running && !state.finished) {
-      if (state.lastFrameTs !== null) {
-        const dtSec = ((now - state.lastFrameTs) / 1000) * state.speed;
-        const prevStage = getCurrentStageInfo().stage.id;
-        state.elapsedExamSec += dtSec;
+  // Session Persistence & Wall-Clock Sync
+  function saveSessionState() {
+    try {
+      const serializedModules = {};
+      Object.keys(state.modules).forEach((id) => {
+        const m = state.modules[id];
+        serializedModules[id] = {
+          elapsedSec: m.elapsedSec,
+          completed: m.completed,
+          doneQuestions: Array.from(m.doneQuestions)
+        };
+      });
+      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify({
+        examLevel: state.examLevel,
+        startTimeStr: state.startTimeStr,
+        skipPrep: state.skipPrep,
+        speed: state.speed,
+        running: state.running,
+        finished: state.finished,
+        elapsedExamSec: state.elapsedExamSec,
+        lastWallMs: state.lastWallMs,
+        activeModuleId: state.activeModuleId,
+        lastStageId: state.lastStageId,
+        alertedFlags: Array.from(state.alertedFlags),
+        modules: serializedModules
+      }));
+      state.lastSaveWallMs = Date.now();
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
 
-        // Track active module elapsed time (only during active test stages, not prep/collect)
-        if (prevStage !== 'prep' && prevStage !== 'collect' && state.activeModuleId && state.modules[state.activeModuleId]) {
-          state.modules[state.activeModuleId].elapsedSec += dtSec;
-        }
+  function clearSessionState() {
+    try {
+      localStorage.removeItem(STORAGE_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
+  }
 
-        const totalDur = getTotalExamDurationSec();
-        if (state.elapsedExamSec >= totalDur) {
-          state.elapsedExamSec = totalDur;
-          finishExam();
-        } else {
-          const curStage = getCurrentStageInfo().stage.id;
-          if (curStage !== prevStage) {
-            const nextDefault = getCurrentStageInfo().stage.defaultModule;
-            if (nextDefault) state.activeModuleId = nextDefault;
-            renderTimeline();
-            renderModules();
+  function restoreSessionState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_SESSION_KEY);
+      if (!raw) return false;
+      const saved = JSON.parse(raw);
+      if (!saved || saved.finished) return false;
+
+      if (saved.examLevel && EXAM_MODES[saved.examLevel]) {
+        state.examLevel = saved.examLevel;
+        applyExamLevelUI();
+      }
+      if (saved.startTimeStr) state.startTimeStr = saved.startTimeStr;
+      if (typeof saved.skipPrep === 'boolean') state.skipPrep = saved.skipPrep;
+      if (saved.speed) state.speed = Number(saved.speed) || 1;
+
+      initModulesState();
+      if (saved.modules) {
+        Object.keys(state.modules).forEach((id) => {
+          const sm = saved.modules[id];
+          if (sm) {
+            state.modules[id].elapsedSec = Number(sm.elapsedSec) || 0;
+            state.modules[id].completed = Boolean(sm.completed);
+            state.modules[id].doneQuestions = new Set(Array.isArray(sm.doneQuestions) ? sm.doneQuestions : []);
           }
+        });
+      }
+
+      state.elapsedExamSec = Number(saved.elapsedExamSec) || 0;
+      state.running = Boolean(saved.running);
+      state.lastWallMs = saved.lastWallMs ? Number(saved.lastWallMs) : null;
+      if (saved.activeModuleId && state.modules[saved.activeModuleId]) {
+        state.activeModuleId = saved.activeModuleId;
+      }
+      state.lastStageId = saved.lastStageId || null;
+      state.alertedFlags = new Set(Array.isArray(saved.alertedFlags) ? saved.alertedFlags : []);
+
+      if (state.running) {
+        el.btnStartPause.textContent = '暂停计时';
+        syncExamProgress();
+      } else if (state.elapsedExamSec > 0) {
+        el.btnStartPause.textContent = '继续模拟';
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function allocateModuleElapsed(fromExamSec, toExamSec, initialStageId) {
+    if (toExamSec <= fromExamSec) return;
+    const stages = getActiveStages();
+    for (let i = 0; i < stages.length; i++) {
+      const st = stages[i];
+      if (st.id === 'prep' || st.id === 'collect') continue;
+      const overlapStart = Math.max(fromExamSec, st.startOffsetSec);
+      const overlapEnd = Math.min(toExamSec, st.endOffsetSec);
+      if (overlapEnd > overlapStart) {
+        const overlapSec = overlapEnd - overlapStart;
+        // If we are still in the stage where timing started, credit user's chosen activeModuleId;
+        // if sleep/elapsed crossed into a later stage, credit that stage's default module (unless already in reading_trans)
+        let targetModId = st.defaultModule;
+        if (st.id === initialStageId && state.activeModuleId && state.modules[state.activeModuleId]) {
+          targetModId = state.activeModuleId;
+        } else if (st.id === 'reading_trans' && initialStageId === 'reading_trans' && state.activeModuleId) {
+          targetModId = state.activeModuleId;
+        }
+        if (targetModId && state.modules[targetModId]) {
+          state.modules[targetModId].elapsedSec += overlapSec;
         }
       }
-      state.lastFrameTs = now;
+    }
+  }
+
+  function syncExamProgress() {
+    if (!state.running || state.finished) return false;
+    const nowWall = Date.now();
+    if (state.lastWallMs === null) {
+      state.lastWallMs = nowWall;
+      return false;
+    }
+    const deltaWallSec = (nowWall - state.lastWallMs) / 1000;
+    if (deltaWallSec <= 0) {
+      state.lastWallMs = nowWall;
+      return false;
+    }
+
+    const dtSec = deltaWallSec * state.speed;
+    const prevElapsed = state.elapsedExamSec;
+    const prevStageId = getCurrentStageInfo().stage.id;
+    const totalDur = getTotalExamDurationSec();
+    const nextElapsed = Math.min(totalDur, prevElapsed + dtSec);
+
+    allocateModuleElapsed(prevElapsed, nextElapsed, prevStageId);
+    state.elapsedExamSec = nextElapsed;
+    state.lastWallMs = nowWall;
+
+    if (state.elapsedExamSec >= totalDur) {
+      state.running = false;
+      state.finished = true;
+      state.lastWallMs = null;
+      el.btnStartPause.textContent = '重新开始';
+      clearSessionState();
+      saveCurrentReport();
+      showVisualAlert('模拟结束！已为你生成本次做题用时复盘报告', 'info');
+      renderTimeline();
+      renderClocks();
+      renderModules();
+      openHistoryModal();
+      return true;
+    }
+
+    const curStage = getCurrentStageInfo().stage;
+    if (curStage.id !== prevStageId) {
+      if (curStage.defaultModule) {
+        state.activeModuleId = curStage.defaultModule;
+      }
+      renderTimeline();
+      renderModules();
+      saveSessionState();
+      return true;
+    }
+
+    if (nowWall - state.lastSaveWallMs >= 5000) {
+      saveSessionState();
+    }
+    return false;
+  }
+
+  // Animation Loop (uses Date.now() anchor via syncExamProgress so sleep/screen-off never loses time)
+  function tick() {
+    if (state.running && !state.finished) {
+      syncExamProgress();
       renderClocks();
       updateModuleTimersInPlace();
     }
@@ -896,15 +1067,46 @@
       });
     });
 
+    const handleWakeSync = () => {
+      if (state.running && !state.finished) {
+        syncExamProgress();
+        renderTimeline();
+        renderClocks();
+        updateModuleTimersInPlace();
+      }
+    };
+
     document.addEventListener('visibilitychange', async () => {
-      if (document.visibilityState === 'visible' && state.wakeLockEnabled && 'wakeLock' in navigator) {
-        try {
-          state.wakeLockSentinel = await navigator.wakeLock.request('screen');
-        } catch {
-          // Ignore
+      if (document.visibilityState === 'visible') {
+        handleWakeSync();
+        if (state.wakeLockEnabled && 'wakeLock' in navigator) {
+          try {
+            state.wakeLockSentinel = await navigator.wakeLock.request('screen');
+          } catch {
+            // Ignore
+          }
         }
+      } else if (state.running && !state.finished) {
+        syncExamProgress();
+        saveSessionState();
       }
     });
+
+    window.addEventListener('pageshow', handleWakeSync);
+    window.addEventListener('focus', handleWakeSync);
+    window.addEventListener('pagehide', () => {
+      if (state.running && !state.finished) {
+        syncExamProgress();
+        saveSessionState();
+      }
+    });
+
+    // Heartbeat fallback when rAF is throttled in background tabs
+    setInterval(() => {
+      if (state.running && !state.finished) {
+        syncExamProgress();
+      }
+    }, 1000);
   }
 
   function registerOfflineSW() {
@@ -922,6 +1124,7 @@
   buildAnalogFace();
   loadPrefs();
   initModulesState();
+  restoreSessionState();
   bindEvents();
   renderTimeline();
   renderClocks();
