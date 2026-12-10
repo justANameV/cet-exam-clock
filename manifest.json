@@ -1,0 +1,16 @@
+{
+  "name": "CET-4/6 考场模拟时钟",
+  "short_name": "四六级时钟",
+  "description": "中国大陆大学生英语四六级考试模拟时钟与做题进度把控面板",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f6f4ef",
+  "theme_color": "#1e3a5f",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='46' fill='%23f6f4ef' stroke='%231e3a5f' stroke-width='6'/><line x1='50' y1='50' x2='50' y2='24' stroke='%231e3a5f' stroke-width='5' stroke-linecap='round'/><line x1='50' y1='50' x2='70' y2='50' stroke='%231e3a5f' stroke-width='4' stroke-linecap='round'/><circle cx='50' cy='50' r='4' fill='%23d93829'/></svg>",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
